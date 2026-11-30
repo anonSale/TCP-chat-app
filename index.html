@@ -32,6 +32,9 @@ header{padding:12px 16px;border-bottom:1px solid var(--border);display:flex;just
 .line b{font-weight:500}
 .me{background:var(--me);align-self:flex-end}
 .dm{background:var(--dm)}
+.line audio{display:block;margin-top:4px;max-width:100%}
+button#mic{background:var(--panel);color:var(--text);border:1px solid var(--border)}
+button#mic.rec{background:var(--err);color:#fff;border-color:var(--err)}
 .sys{color:var(--muted);font-size:14px;align-self:center}
 .err{color:var(--err);font-size:14px;align-self:center}
 form#send{display:flex;gap:8px;padding:12px 16px;border-top:1px solid var(--border)}
@@ -51,7 +54,7 @@ form#send{display:flex;gap:8px;padding:12px 16px;border-top:1px solid var(--bord
   <main>
     <header><span id="who"></span><span id="status">connected</span></header>
     <div id="log" aria-live="polite"></div>
-    <form id="send"><input id="text" placeholder="Message, or /dm name text" autocomplete="off"><button id="send-btn">Send</button></form>
+    <form id="send"><input id="text" placeholder="Message, or /dm name text" autocomplete="off"><button type="button" id="mic" title="Record a voice note (type /dm name first to send it privately)">Record</button><button id="send-btn">Send</button></form>
   </main>
 </section>
 
@@ -105,6 +108,8 @@ function connect(name) {
     if (m.type === "msg") addLine("", m.from + ":", m.text);
     else if (m.type === "dm") addLine("dm", "DM from " + m.from + ":", m.text);
     else if (m.type === "dm_sent") addLine("dm me", "DM to " + m.to + ":", m.text);
+    else if (m.type === "voice") addVoice(m.private ? "dm" : "", (m.private ? "Voice DM from " : "Voice from ") + m.from + ":", m.mime, m.data, m.duration);
+    else if (m.type === "voice_sent") { /* delivery confirmation; the note is already shown */ }
     else if (m.type === "users") setUsers(m.users || []);
     else if (m.type === "error") addLine("err", "", m.text);
     else if (m.type === "system") {
@@ -117,6 +122,7 @@ function connect(name) {
     $("status").textContent = "disconnected";
     addLine("err", "", "Disconnected. Reload the page to rejoin.");
     $("send-btn").disabled = true;
+    $("mic").disabled = true;
   };
 }
 
@@ -143,6 +149,79 @@ $("send").onsubmit = e => {
   send({ type: "msg", text: t });
   addLine("me", "You:", t);
 };
+
+function addVoice(cls, who, mime, data, secs) {
+  const ok = /^audio\/[\w.+-]+$/.test(mime || "") && /^[A-Za-z0-9+\/=]+$/.test(data || "");
+  if (!ok) return addLine("err", "", "Received an invalid voice note.");
+  const d = document.createElement("div");
+  d.className = "line " + cls;
+  const b = document.createElement("b");
+  b.textContent = who + (secs ? " (" + secs + "s)" : "");
+  const a = document.createElement("audio");
+  a.controls = true;
+  a.src = "data:" + mime + ";base64," + data;
+  d.append(b, a);
+  $("log").appendChild(d);
+  $("log").scrollTop = $("log").scrollHeight;
+}
+
+let rec = null, chunks = [], recStart = 0, recTimer = null;
+const MAX_SECONDS = 20;
+
+function pickMime() {
+  const types = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg;codecs=opus"];
+  return types.find(t => window.MediaRecorder && MediaRecorder.isTypeSupported(t)) || "";
+}
+
+async function toggleRecord() {
+  if (rec) { rec.stop(); return; }
+  if (!navigator.mediaDevices || !window.MediaRecorder) {
+    return addLine("err", "", "Voice notes need a modern browser and an https:// (or localhost) page.");
+  }
+  let stream;
+  try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
+  catch { return addLine("err", "", "Microphone access was blocked."); }
+  const mime = pickMime();
+  const opts = { audioBitsPerSecond: 24000 };
+  if (mime) opts.mimeType = mime;
+  rec = new MediaRecorder(stream, opts);
+  chunks = []; recStart = Date.now();
+  rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+  rec.onstop = () => {
+    clearInterval(recTimer);
+    stream.getTracks().forEach(t => t.stop());
+    const secs = Math.round((Date.now() - recStart) / 100) / 10;
+    const type = (rec.mimeType || mime || "audio/webm").split(";")[0];
+    rec = null;
+    $("mic").textContent = "Record";
+    $("mic").classList.remove("rec");
+    sendVoice(new Blob(chunks, { type }), secs);
+  };
+  rec.start();
+  $("mic").classList.add("rec");
+  recTimer = setInterval(() => {
+    const s = Math.floor((Date.now() - recStart) / 1000);
+    $("mic").textContent = "Stop " + s + "s";
+    if (s >= MAX_SECONDS && rec) rec.stop();
+  }, 250);
+}
+
+function sendVoice(blob, secs) {
+  if (blob.size < 500) return addLine("err", "", "The recording was empty.");
+  const reader = new FileReader();
+  reader.onload = () => {
+    const data = reader.result.split(",")[1];
+    if (data.length > 400000) return addLine("err", "", "Voice note is too long.");
+    const dm = $("text").value.trim().match(/^\/dm (\S+)/);
+    const obj = { type: "voice", mime: blob.type, duration: secs, data };
+    if (dm) obj.to = dm[1];
+    send(obj);
+    addVoice(dm ? "dm me" : "me", dm ? "Voice to " + dm[1] + ":" : "You:", blob.type, data, secs);
+  };
+  reader.readAsDataURL(blob);
+}
+
+$("mic").onclick = toggleRecord;
 
 setInterval(() => { if (me) send({ type: "users" }); }, 25000);
 </script>

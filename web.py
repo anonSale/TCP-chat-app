@@ -12,7 +12,7 @@ import server                                   # the existing TCP chat server
 HTTP_PORT = int(os.environ.get("PORT", 8080))   # Railway's public HTTP port
 CHAT_PORT = server.PORT                         # internal TCP chat port (5000)
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"   # constant defined by RFC 6455
-MAX_PAYLOAD = 64 * 1024
+MAX_PAYLOAD = 2 * 1024 * 1024
 
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "index.html"), "rb") as f:
     INDEX = f.read()
@@ -60,7 +60,8 @@ def read_message(sock, send_frame):
         mask = recv_exact(sock, 4) if masked else b""
         data = recv_exact(sock, ln)
         if masked:                              # browsers always mask
-            data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+            key = (mask * (ln // 4 + 1))[:ln]
+            data = (int.from_bytes(data, "big") ^ int.from_bytes(key, "big")).to_bytes(ln, "big")
         if op == 9:                             # ping -> pong
             send_frame(10, data)
             continue
@@ -155,14 +156,19 @@ def handle(conn, addr):
 
 
 def main():
-    if HTTP_PORT == CHAT_PORT:
-        raise SystemExit(f"PORT and CHAT_PORT are both {HTTP_PORT}; they must differ")
+    http_port = HTTP_PORT
+    if http_port == CHAT_PORT:
+        # Don't crash: keep the raw TCP chat server alive and move the web page.
+        http_port = 8080
+        print(f"WARNING: PORT is {CHAT_PORT}, the same as the TCP chat port. "
+              f"Using {http_port} for the web page. Set the PORT variable to {http_port} "
+              f"and point the Railway domain at port {http_port}.", flush=True)
     threading.Thread(target=server.main, daemon=True).start()     # raw TCP chat server
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind(("0.0.0.0", HTTP_PORT))
+    srv.bind(("0.0.0.0", http_port))
     srv.listen()
-    print(f"web gateway on :{HTTP_PORT} -> TCP chat on :{CHAT_PORT}", flush=True)
+    print(f"web gateway on :{http_port} -> TCP chat on :{CHAT_PORT}", flush=True)
     while True:
         conn, addr = srv.accept()
         threading.Thread(target=handle, args=(conn, addr), daemon=True).start()

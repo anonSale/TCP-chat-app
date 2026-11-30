@@ -1,8 +1,9 @@
-import socket, threading, json, os
+import socket, threading, json, os, base64
 
 HOST = "0.0.0.0"
 PORT = int(os.environ.get("CHAT_PORT", 5000))
-MAX_LINE = 65536                 # longest accepted message line, in characters
+MAX_LINE = 600_000               # longest accepted message line, in characters
+MAX_VOICE_BYTES = 300_000        # largest voice note, in raw (decoded) bytes
 clients = {}                     # username -> socket
 lock = threading.Lock()
 
@@ -39,6 +40,14 @@ def handle(conn, addr):
             line = reader.readline(MAX_LINE)
             if not line:                       # b"" from recv: client closed (FIN)
                 break
+            if len(line) >= MAX_LINE and not line.endswith("\n"):
+                # message longer than the limit: discard the rest of that line
+                while True:
+                    rest = reader.readline(MAX_LINE)
+                    if not rest or rest.endswith("\n"):
+                        break
+                send(conn, {"type": "error", "text": "message too large"})
+                continue
             line = line.strip()
             if not line:
                 continue
@@ -91,6 +100,44 @@ def handle(conn, addr):
                 else:
                     remove_user(to, target)
                     send(conn, {"type": "error", "text": f"user '{to}' not found"})
+
+            elif t == "voice":
+                mime = str(msg.get("mime", ""))
+                data = msg.get("data", "")
+                to = msg.get("to")
+                if not (mime.startswith("audio/") and len(mime) <= 60):
+                    send(conn, {"type": "error", "text": "voice note needs an audio/* mime type"})
+                    continue
+                try:
+                    raw = base64.b64decode(data, validate=True) if isinstance(data, str) else b""
+                except ValueError:
+                    raw = b""
+                if not raw:
+                    send(conn, {"type": "error", "text": "invalid voice data"})
+                    continue
+                if len(raw) > MAX_VOICE_BYTES:
+                    send(conn, {"type": "error", "text": f"voice note too large (max {MAX_VOICE_BYTES // 1000} KB)"})
+                    continue
+                try:
+                    duration = round(float(msg.get("duration", 0)), 1)
+                except (TypeError, ValueError):
+                    duration = 0
+                if not (0 <= duration <= 600):
+                    duration = 0
+                out = {"type": "voice", "from": username, "mime": mime, "duration": duration, "data": data}
+                print(f"voice note from {username}: {len(raw)} bytes", flush=True)
+                if to is None:
+                    broadcast(out, exclude=username)
+                else:
+                    with lock:
+                        target = clients.get(to)
+                    if target is None:
+                        send(conn, {"type": "error", "text": f"user '{to}' not found"})
+                    elif send(target, {**out, "private": True}):
+                        send(conn, {"type": "voice_sent", "to": to, "duration": duration})
+                    else:
+                        remove_user(to, target)
+                        send(conn, {"type": "error", "text": f"user '{to}' not found"})
 
             elif t == "users":
                 with lock:
