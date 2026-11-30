@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TCP Chat</title>
+<style>
+:root{--bg:#fff;--panel:#f4f3ef;--text:#1c1c1a;--muted:#6b6b66;--border:#d9d7cf;--accent:#534ab7;--on-accent:#fff;--me:#eeedfe;--dm:#faeeda;--err:#a32d2d}
+@media (prefers-color-scheme:dark){:root{--bg:#1c1c1a;--panel:#262624;--text:#eceae2;--muted:#9c9a92;--border:#3d3d3a;--accent:#afa9ec;--on-accent:#1c1c1a;--me:#3c3489;--dm:#633806;--err:#f09595}}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;background:var(--bg);color:var(--text)}
+button,input{font:inherit;color:inherit}
+input{background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:10px 12px;width:100%}
+input:focus{outline:2px solid var(--accent);outline-offset:-1px}
+button{background:var(--accent);color:var(--on-accent);border:0;border-radius:8px;padding:10px 18px;cursor:pointer}
+button:disabled{opacity:.5;cursor:default}
+#join{max-width:360px;margin:15vh auto 0;padding:0 20px}
+#join h1{font-size:22px;font-weight:500;margin:0 0 4px}
+#join p{color:var(--muted);margin:0 0 16px}
+#join form{display:flex;gap:8px}
+#join-err{color:var(--err);min-height:24px;margin-top:8px;font-size:14px}
+#chat{display:none;height:100%;grid-template-columns:200px 1fr}
+aside{background:var(--panel);border-right:1px solid var(--border);padding:16px;overflow:auto}
+aside h2{font-size:13px;font-weight:500;color:var(--muted);margin:0 0 8px}
+aside button{display:block;width:100%;text-align:left;background:none;color:var(--text);padding:6px 8px;border-radius:6px}
+aside button:hover{background:var(--border)}
+main{display:flex;flex-direction:column;min-width:0;height:100%}
+header{padding:12px 16px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;font-size:14px;color:var(--muted)}
+#log{flex:1;overflow:auto;padding:16px;display:flex;flex-direction:column;gap:6px}
+.line{padding:6px 10px;border-radius:8px;max-width:85%;word-wrap:break-word;overflow-wrap:anywhere}
+.line b{font-weight:500}
+.me{background:var(--me);align-self:flex-end}
+.dm{background:var(--dm)}
+.sys{color:var(--muted);font-size:14px;align-self:center}
+.err{color:var(--err);font-size:14px;align-self:center}
+form#send{display:flex;gap:8px;padding:12px 16px;border-top:1px solid var(--border)}
+@media (max-width:640px){#chat{grid-template-columns:1fr;grid-template-rows:auto 1fr}aside{border-right:0;border-bottom:1px solid var(--border);max-height:90px}}
+</style>
+</head>
+<body>
+<section id="join">
+  <h1>TCP Chat</h1>
+  <p>Pick a nickname to join the room.</p>
+  <form id="join-form"><input id="name" maxlength="20" placeholder="Nickname" autocomplete="off" autofocus><button>Join</button></form>
+  <div id="join-err" role="alert"></div>
+</section>
+
+<section id="chat">
+  <aside><h2>Online (click to DM)</h2><div id="users"></div></aside>
+  <main>
+    <header><span id="who"></span><span id="status">connected</span></header>
+    <div id="log" aria-live="polite"></div>
+    <form id="send"><input id="text" placeholder="Message, or /dm name text" autocomplete="off"><button id="send-btn">Send</button></form>
+  </main>
+</section>
+
+<script>
+const $ = id => document.getElementById(id);
+let ws = null, pending = null, me = null;
+
+function addLine(cls, who, text) {
+  const d = document.createElement("div");
+  d.className = "line " + cls;
+  if (who) { const b = document.createElement("b"); b.textContent = who + " "; d.appendChild(b); }
+  d.appendChild(document.createTextNode(text));
+  const log = $("log");
+  log.appendChild(d);
+  log.scrollTop = log.scrollHeight;
+}
+const send = obj => ws && ws.readyState === 1 && ws.send(JSON.stringify(obj));
+
+function setUsers(list) {
+  const box = $("users");
+  box.replaceChildren();
+  list.filter(u => u !== me).forEach(u => {
+    const b = document.createElement("button");
+    b.type = "button"; b.textContent = u;
+    b.onclick = () => { $("text").value = "/dm " + u + " "; $("text").focus(); };
+    box.appendChild(b);
+  });
+  if (!box.children.length) box.textContent = "Nobody else yet";
+}
+
+function connect(name) {
+  pending = name;
+  $("join-err").textContent = "";
+  ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws");
+  ws.onopen = () => send({ type: "join", username: name });
+  ws.onmessage = e => {
+    let m; try { m = JSON.parse(e.data); } catch { return; }
+    if (!me) {
+      if (m.type === "system" && m.text === "welcome " + pending) {
+        me = pending;
+        $("join").style.display = "none";
+        $("chat").style.display = "grid";
+        $("who").textContent = "Signed in as " + me;
+        send({ type: "users" });
+        $("text").focus();
+      } else if (m.type === "error") {
+        $("join-err").textContent = m.text;
+      }
+      return;
+    }
+    if (m.type === "msg") addLine("", m.from + ":", m.text);
+    else if (m.type === "dm") addLine("dm", "DM from " + m.from + ":", m.text);
+    else if (m.type === "dm_sent") addLine("dm me", "DM to " + m.to + ":", m.text);
+    else if (m.type === "users") setUsers(m.users || []);
+    else if (m.type === "error") addLine("err", "", m.text);
+    else if (m.type === "system") {
+      addLine("sys", "", m.text);
+      if (/ (joined|left)$/.test(m.text)) send({ type: "users" });
+    }
+  };
+  ws.onclose = () => {
+    if (!me) { if (!$("join-err").textContent) $("join-err").textContent = "Could not connect. Try again."; return; }
+    $("status").textContent = "disconnected";
+    addLine("err", "", "Disconnected. Reload the page to rejoin.");
+    $("send-btn").disabled = true;
+  };
+}
+
+$("join-form").onsubmit = e => {
+  e.preventDefault();
+  const n = $("name").value.trim();
+  if (!n) { $("join-err").textContent = "Enter a nickname."; return; }
+  if (ws) ws.close();
+  connect(n);
+};
+
+$("send").onsubmit = e => {
+  e.preventDefault();
+  const t = $("text").value.trim();
+  if (!t) return;
+  $("text").value = "";
+  if (t === "/users") return send({ type: "users" });
+  if (t.startsWith("/dm ")) {
+    const p = t.split(" ");
+    const to = p[1], body = p.slice(2).join(" ").trim();
+    if (!to || !body) return addLine("err", "", "Usage: /dm <user> <text>");
+    return send({ type: "dm", to, text: body });
+  }
+  send({ type: "msg", text: t });
+  addLine("me", "You:", t);
+};
+
+setInterval(() => { if (me) send({ type: "users" }); }, 25000);
+</script>
+</body>
+</html>
