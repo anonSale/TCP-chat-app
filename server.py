@@ -1,4 +1,4 @@
-import socket, threading, json, os, base64
+import socket, threading, json, os, base64, traceback
 
 HOST = "0.0.0.0"
 PORT = int(os.environ.get("CHAT_PORT", 5000))
@@ -6,14 +6,27 @@ MAX_LINE = 600_000               # longest accepted message line, in characters
 MAX_VOICE_BYTES = 300_000        # largest voice note, in raw (decoded) bytes
 clients = {}                     # username -> socket
 lock = threading.Lock()
+client_send_locks = {}
 
 
 def send(sock, obj):
-    """Send one JSON line. Returns False (never raises) if the socket is dead."""
+    """Send one complete JSON line safely."""
+
+    with lock:
+        send_lock = client_send_locks.setdefault(
+            sock, threading.Lock()
+        )
+
     try:
-        sock.sendall((json.dumps(obj) + "\n").encode("utf-8"))
+        data = (json.dumps(obj) + "\n").encode("utf-8")
+
+        with send_lock:
+            sock.sendall(data)
+
         return True
-    except OSError:
+
+    except OSError as e:
+        print(f"Send failed: {e}", flush=True)
         return False
 
 
@@ -88,6 +101,10 @@ def handle(conn, addr):
 
             elif t == "dm":
                 to = msg.get("to")
+                print(
+                    f"DM request: sender={username}, recipient={to}",
+                    flush=True
+                )
                 text = str(msg.get("text", "")).strip()
                 if not text:
                     continue
@@ -97,6 +114,10 @@ def handle(conn, addr):
                     send(conn, {"type": "error", "text": f"user '{to}' not found"})
                 elif send(target, {"type": "dm", "from": username, "text": text}):
                     send(conn, {"type": "dm_sent", "to": to, "text": text})   # confirmation
+                    print(
+                        f"DM delivered: {username} -> {to}",
+                        flush=True
+                    )
                 else:
                     remove_user(to, target)
                     send(conn, {"type": "error", "text": f"user '{to}' not found"})
@@ -144,8 +165,13 @@ def handle(conn, addr):
                     names = list(clients)
                 send(conn, {"type": "users", "users": names})
             # unknown types are ignored
-    except (OSError, ValueError):
-        pass                                   # reset / abrupt disconnect / bad bytes
+    except Exception as e:
+        print(
+            f"ERROR handling client {addr} ({username}): {e}",
+            flush=True
+        )
+
+        traceback.print_exc()                                   # reset / abrupt disconnect / bad bytes
     finally:
         if username:
             remove_user(username, conn)
